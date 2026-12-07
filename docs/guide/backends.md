@@ -55,6 +55,12 @@ s.solve()
 - The vector inputs (`c`, `b`, `h_l`, `h_u`, `x_l`, `x_u`) are dense GPU arrays: 1D shared,
   or 2D `(B, k)` per problem. The batch size `B` is read from the batched inputs.
 
+For `float64` constraint matrices with 40-48 rows and 17-24 columns, the
+dense solver can use Warp instead of cuBLAS to compute the upper triangle of
+`G_scaled.T @ G_scaled`. Both paths scale the rows by `sqrt(w)` first.
+The choice depends on the GPU model. Run `examples/benchmark_weighted_syrk.py`
+with `--output results.csv` to see which path your GPU uses.
+
 ---
 
 ## `SparseSolver`
