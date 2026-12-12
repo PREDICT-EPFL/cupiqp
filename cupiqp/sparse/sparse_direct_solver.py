@@ -5,6 +5,7 @@ import numpy as np
 import warp as wp
 import nvtx
 from cuda.bindings import runtime as cudart
+import nvmath
 from nvmath.bindings import cudss
 
 from .batched_csr import UniformBatchedCsrMatrix, to_wp_int32
@@ -96,9 +97,12 @@ class _CudssSolver(SparseDirectSolver):
 
     def __init__(self, matrix: UniformBatchedCsrMatrix, use_deterministic_mode: bool = False) -> None:
         super().__init__(matrix)
-        _CUDSS_VALUE_TYPE = {wp.float32: cudss.DataType.R_32F, wp.float64: cudss.DataType.R_64F}
+        _CUDSS_VALUE_TYPE = {
+            wp.float32: nvmath.CudaDataType.CUDA_R_32F,
+            wp.float64: nvmath.CudaDataType.CUDA_R_64F,
+        }
         value_type = _CUDSS_VALUE_TYPE[matrix.dtype]
-        index_type = cudss.DataType.R_32I
+        index_type = nvmath.CudaDataType.CUDA_R_32I
 
         self._cudss_handle = cudss.create()
         self._cudss_config = cudss.config_create()
@@ -143,8 +147,9 @@ class _CudssSolver(SparseDirectSolver):
         self._config_set(cudss.ConfigParam.USE_SUPERPANELS, 0)
         self._config_set(cudss.ConfigParam.IR_N_STEPS, 0)  # NOTE: iterative refinement steps, to be tuned
         # cudss has IR_TOL, but not implemented yet according to https://docs.nvidia.com/cuda/cudss/types.html#c.cudssConfigParam_t.CUDSS_CONFIG_IR_TOL
-        # NOTE: pivoting settings left at the cuDSS defaults; possible tuning knobs:
-        # self._config_set(cudss.ConfigParam.PIVOT_TYPE, cudss.PivotType.PIVOT_GLOBAL_COL)
+        # In cuDSS 1.0+, PIVOT_AUTO resolves to PIVOT_BUNCH_KAUFMAN for symmetric
+        # matrices, which is synchronous in the solve phase and breaks CUDA graph capture.
+        self._config_set(cudss.ConfigParam.PIVOT_TYPE, cudss.PivotType.PIVOT_DIAGONAL)
         # self._config_set(cudss.ConfigParam.PIVOT_THRESHOLD, 1.0)
         # self._config_set(cudss.ConfigParam.PIVOT_EPSILON, 1e-12)
         # Bit-wise reproducible results across runs; slower kernels.
@@ -280,7 +285,11 @@ class _CudssSolver(SparseDirectSolver):
 
         Searches across CUDA version packages (nvidia.cu11, nvidia.cu12, nvidia.cu13, ...)
         since the package name depends on the installed CUDA toolkit version.
+        Only a layer with the same major version (SONAME suffix) as the loaded
+        cuDSS library is accepted; cuDSS rejects a mismatched one.
         """
+        major = cudss.get_property(nvmath.LibraryPropertyType.MAJOR_VERSION)
+        lib_name = f"libcudss_mtlayer_gomp.so.{major}"
         for cuda_version in range(13, 10, -1):  # try 13, 12, 11
             spec = importlib.util.find_spec(f"nvidia.cu{cuda_version}")
             if spec is None:
@@ -290,7 +299,7 @@ class _CudssSolver(SparseDirectSolver):
             search_paths = spec.submodule_search_locations
             if search_paths:
                 for base in search_paths:
-                    lib = os.path.join(base, "lib", "libcudss_mtlayer_gomp.so.0")
+                    lib = os.path.join(base, "lib", lib_name)
                     if os.path.isfile(lib):
                         return lib
         return None
