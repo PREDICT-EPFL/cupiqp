@@ -7,6 +7,22 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-12
+
+### Changed
+
+- Require nvmath-python 1.1.0 or newer. With the `cuda12` or `cuda13` extra this
+  installs cuDSS 1.0 or newer for the sparse backend. cuDSS 0.8 could return
+  non-finite factorizations when the batch size was large.
+- Fewer kernel launches per interior-point iteration: several kernels for the
+  KKT update and factorization, the regularization update, and the predictor
+  and corrector steps are fused.
+
+### Fixed
+
+- `float32` solves now use the `float32` machine epsilon when keeping the dual
+  variables away from the boundary, instead of the `float64` value.
+
 ## [0.1.0] - 2026-10-26
 
 First public release.
@@ -33,5 +49,6 @@ First public release.
 - `cuda12` and `cuda13` extras that install the matching NVIDIA runtime
   libraries through nvmath-python, plus `torch` and `jax` extras.
 
-[Unreleased]: https://github.com/PREDICT-EPFL/cupiqp/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/PREDICT-EPFL/cupiqp/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/PREDICT-EPFL/cupiqp/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/PREDICT-EPFL/cupiqp/releases/tag/v0.1.0
