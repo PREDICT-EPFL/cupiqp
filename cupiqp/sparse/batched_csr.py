@@ -82,11 +82,13 @@ class UniformBatchedCsrMatrix:
             data_wp = as_warp_array(data, "data", dtype)
         else:
             data_wp = wp.array(np.ascontiguousarray(data, dtype=wp.dtype_to_numpy(dtype)), dtype=dtype, device=device)
-        if tuple(data_wp.shape) == (nnz,):
-            data_wp = batch_broadcast_view(data_wp, batch_size)
-        if tuple(data_wp.shape) != (batch_size, nnz):
+        # The broadcast view does not own its memory: data_wp must stay alive
+        # until the copy below is issued, or the pool may hand its block to
+        # self._data and the copy reads its own (uninitialized) destination.
+        data_src = batch_broadcast_view(data_wp, batch_size) if tuple(data_wp.shape) == (nnz,) else data_wp
+        if tuple(data_src.shape) != (batch_size, nnz):
             raise ValueError(
-                f"data must have shape ({batch_size}, {nnz}) or ({nnz},), got {tuple(data_wp.shape)}."
+                f"data must have shape ({batch_size}, {nnz}) or ({nnz},), got {tuple(data_src.shape)}."
             )
 
         self._batch_size = batch_size
@@ -99,7 +101,7 @@ class UniformBatchedCsrMatrix:
         self._indices = indices_wp
         self._data = wp.empty((batch_size, nnz), dtype=dtype, device=device)
         if nnz > 0:
-            wp.copy(self._data, data_wp)
+            wp.copy(self._data, data_src)
         self._row_indices: Optional[wp.array] = None
 
     # ------------------------------------------------------------------
