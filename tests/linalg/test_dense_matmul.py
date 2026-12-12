@@ -11,8 +11,9 @@ from cupiqp.dense.dense_matmul import (
     DenseGemv,
     DenseSyrk,
     DenseWeightedSyrk,
+    _use_warp_scaled_syrk,
 )
-from tests.helpers import DTYPES, to_wp
+from tests.helpers import DTYPES, broadcast, to_wp
 from tests.tolerances import MATMUL_TOL
 
 # (rows, cols): small enough for the Warp kernels, and large enough for cuBLAS.
@@ -21,6 +22,7 @@ SHAPES = {
     "cublas": (WARP_MATMUL_MAX_ROWS + 8, WARP_MATMUL_MAX_COLS + 4),
     "zero_rows": (0, WARP_MATMUL_MAX_COLS + 4),
 }
+WEIGHTED_SHAPES = {**SHAPES, "extended": (48, 24), "fallback": (49, 25)}
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -82,11 +84,11 @@ def test_syrk_upper_triangle(dtype, shape, B, accumulate):
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
-@pytest.mark.parametrize("shape", sorted(SHAPES))
+@pytest.mark.parametrize("shape", sorted(WEIGHTED_SHAPES))
 @pytest.mark.parametrize("B", [1, 16])
 @pytest.mark.parametrize("accumulate", [False, True])
 def test_weighted_syrk_upper_triangle(dtype, shape, B, accumulate):
-    rows, cols = SHAPES[shape]
+    rows, cols = WEIGHTED_SHAPES[shape]
     np_dtype = wp.dtype_to_numpy(dtype)
     rng = np.random.default_rng(3)
     G = rng.standard_normal((B, rows, cols)).astype(np_dtype)
@@ -101,3 +103,106 @@ def test_weighted_syrk_upper_triangle(dtype, shape, B, accumulate):
     t = MATMUL_TOL[dtype]
     np.testing.assert_allclose(C.numpy()[:, upper], expected[:, upper],
                                rtol=t["rtol"], atol=t["atol"] * max(1, rows))
+
+
+@pytest.mark.parametrize("arch,dtype,rows,cols,expected", [
+    (120, wp.float64, 40, 20, True),
+    (120, wp.float64, 48, 24, True),
+    (120, wp.float64, 49, 24, False),
+    (120, wp.float64, 48, 25, False),
+    (120, wp.float64, 40, 16, False),
+    (120, wp.float32, 40, 20, False),
+    (90, wp.float64, 40, 20, False),
+    (100, wp.float64, 40, 20, False),
+    (121, wp.float64, 40, 20, False),
+    (120, wp.float64, 39, 20, False),
+    (120, wp.float64, 40, 17, True),
+])
+def test_weighted_syrk_dispatch_scope(arch, dtype, rows, cols, expected):
+    assert _use_warp_scaled_syrk(
+        rows, cols, dtype, arch, "NVIDIA GeForce RTX 5070 Ti Laptop GPU",
+    ) is expected
+
+
+@pytest.mark.parametrize("device_name", [
+    "NVIDIA GeForce RTX 5090",
+    "NVIDIA GeForce RTX 5070 Ti",
+    "NVIDIA GeForce RTX 5070 Laptop GPU",
+])
+def test_weighted_syrk_other_gpu_models_keep_existing_dispatch(device_name):
+    assert not _use_warp_scaled_syrk(40, 20, wp.float64, 120, device_name)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("rows,cols", [(40, 20), (48, 24)])
+@pytest.mark.parametrize("accumulate", [False, True])
+def test_weighted_syrk_scaled_rank_deficient(dtype, rows, cols, accumulate):
+    B = 8
+    rng = np.random.default_rng(71)
+    np_dtype = wp.dtype_to_numpy(dtype)
+    G = rng.standard_normal((B, rows, cols)).astype(np_dtype)
+    G[:, :, -1] = G[:, :, 0]
+    w = np.logspace(-6, 6, rows).astype(np_dtype)[None, :].repeat(B, axis=0)
+    w[:, ::3] = 0
+    w[0] = 0
+    C0 = rng.standard_normal((B, cols, cols)).astype(np_dtype)
+    C = to_wp(C0 if accumulate else np.full_like(C0, np.nan), dtype)
+    syrk = DenseWeightedSyrk(B, rows, cols, dtype, CublasHandle(), "cuda")
+    syrk(to_wp(G, dtype), to_wp(w, dtype), C, accumulate=accumulate)
+    g_ref, w_ref = G.astype(np.float64), w.astype(np.float64)
+    product = np.matmul(g_ref.swapaxes(1, 2), w_ref[:, :, None] * g_ref)
+    magnitude = np.matmul(np.abs(g_ref).swapaxes(1, 2), w_ref[:, :, None] * np.abs(g_ref))
+    expected = product + (C0 if accumulate else 0)
+    bound = np.finfo(np_dtype).eps * (4 * rows + 8) * (
+        magnitude + (np.abs(C0) if accumulate else 0)
+    )
+    upper = np.triu(np.ones((cols, cols), dtype=bool))
+    actual = C.numpy()[:, upper]
+    assert np.isfinite(actual).all()
+    assert np.all(np.abs(actual - expected[:, upper]) <= bound[:, upper])
+
+
+@pytest.mark.parametrize("cols", [17, 25])
+def test_weighted_syrk_constructor_routes_fp64(cols):
+    device = wp.get_device("cuda")
+    handle = CublasHandle()
+    DenseWeightedSyrk(1, 40, cols, wp.float64, handle, device)
+    # Outside the legacy small range, only the scaled Warp path avoids cuBLAS.
+    target = device.arch == 120 and device.name == "NVIDIA GeForce RTX 5070 Ti Laptop GPU"
+    assert (handle._handle is None) == (target and cols == 17)
+
+
+@pytest.mark.parametrize("accumulate", [False, True])
+@pytest.mark.parametrize("rows", [1, 40])
+def test_weighted_syrk_preserves_mixed_exponent_cross_term(rows, accumulate):
+    G = np.zeros((1, rows, 17))
+    G[0, 0, :2] = [2.0**-100, 2.0**1000]
+    cross = 2.0**-100
+    initial = np.zeros((1, 17, 17))
+    initial[0, 0, 1] = cross if accumulate else np.nan
+    C = to_wp(initial)
+    product = DenseWeightedSyrk(1, rows, 17, wp.float64, CublasHandle(), "cuda")
+    product(to_wp(G), to_wp(np.full((1, rows), 2.0**-1000)), C, accumulate=accumulate)
+    assert C.numpy()[0, 0, 1] == (2 * cross if accumulate else cross)
+
+
+def test_weighted_syrk_graph_reads_updated_weights():
+    B, rows, cols = 8, 48, 24
+    rng = np.random.default_rng(11)
+    G = rng.standard_normal((rows, cols))
+    weights = np.abs(rng.standard_normal((B, rows)))
+    g, w = broadcast(to_wp(G), B), to_wp(weights)
+    C = wp.empty((B, cols, cols), dtype=wp.float64, device="cuda")
+    syrk = DenseWeightedSyrk(B, rows, cols, wp.float64, CublasHandle(), "cuda")
+    syrk(g, w, C)
+    with wp.ScopedCapture(device="cuda") as capture:
+        syrk(g, w, C)
+    upper = np.triu(np.ones((cols, cols), dtype=bool))
+    for scale in (0.0, 1.0, 1e3):
+        current_weights = weights * scale
+        wp.copy(w, to_wp(current_weights))
+        wp.capture_launch(capture.graph)
+        expected = np.matmul(G.T, current_weights[:, :, None] * G)
+        t = MATMUL_TOL[wp.float64]
+        np.testing.assert_allclose(C.numpy()[:, upper], expected[:, upper],
+                                   rtol=t["rtol"], atol=t["atol"] * rows)

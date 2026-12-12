@@ -2,8 +2,9 @@
 
 Each class handles one matrix shape and chooses its implementation once, at
 construction: a one-thread-per-output-entry Warp kernel for small matrices,
-cuBLAS otherwise. All products run on Warp's current stream, which the solver
-sets to its own stream.
+cuBLAS otherwise. The scaled SYRK in the weighted product has an additional
+device- and precision-gated range. All products run on Warp's current stream, which the
+solver sets to its own stream.
 """
 from typing import Optional
 
@@ -33,11 +34,11 @@ from .dense_matmul_kernels import (
 )
 
 
-# Largest matrix (rows x cols) whose products run as Warp kernels instead of
-# cuBLAS. Below these sizes cuBLAS's smallest batched kernels compute a 32 x 32
+# Default matrix (rows x cols) cutoff for Warp kernels instead of cuBLAS.
+# Below these sizes cuBLAS's smallest batched kernels compute a 32 x 32
 # tile per problem, mostly wasted: on an RTX 5090 a one-thread-per-entry Warp
-# kernel is up to 145x (A^T A) and 15x (matrix-vector) faster. Above them
-# cuBLAS's tiled kernels win.
+# kernel is up to 145x (A^T A) and 15x (matrix-vector) faster. The weighted
+# product has a separate extension below.
 WARP_MATMUL_MAX_COLS = 16
 WARP_MATMUL_MAX_ROWS = 32
 
@@ -45,6 +46,14 @@ WARP_MATMUL_MAX_ROWS = 32
 def _use_warp(rows: int, cols: int) -> bool:
     """Whether the products with a (rows, cols) matrix run as Warp kernels."""
     return rows == 0 or (rows <= WARP_MATMUL_MAX_ROWS and cols <= WARP_MATMUL_MAX_COLS)
+
+
+def _use_warp_scaled_syrk(rows: int, cols: int, dtype, arch: int, device_name: str) -> bool:
+    return (
+        dtype is wp.float64 and arch == 120
+        and device_name == "NVIDIA GeForce RTX 5070 Ti Laptop GPU"
+        and 40 <= rows <= 48 and WARP_MATMUL_MAX_COLS < cols <= 24
+    )
 
 
 class CublasHandle:
@@ -121,11 +130,12 @@ class DenseSyrk:
     ``A^T A`` to it.
     """
 
-    def __init__(self, batch_size: int, rows: int, cols: int, dtype, cublas: CublasHandle):
+    def __init__(self, batch_size: int, rows: int, cols: int, dtype, cublas: CublasHandle,
+                 *, prefer_warp: bool = False):
         self._batch_size = batch_size
         self._rows = rows
         self._cols = cols
-        self._use_warp = _use_warp(rows, cols)
+        self._use_warp = prefer_warp or _use_warp(rows, cols)
         if self._use_warp:
             self._kernel = create_batched_syrk_kernel(False, dtype)
             self._kernel_add = create_batched_syrk_kernel(True, dtype)
@@ -160,8 +170,8 @@ class DenseWeightedSyrk:
     ``(B, rows, cols)`` and nonnegative row weights ``w`` of shape ``(B, rows)``.
 
     Same triangle contract as :class:`DenseSyrk`. The Warp kernel applies the
-    weights inside the product. cuBLAS has no weighted batched product, so its
-    path first writes ``sqrt(w) * G`` to a buffer owned by this object and
+    weights inside the small fused product. The non-fused path first writes
+    ``sqrt(w) * G`` to a buffer owned by this object and
     then runs :class:`DenseSyrk` on it.
     """
 
@@ -176,7 +186,9 @@ class DenseWeightedSyrk:
         else:
             self._scale_kernel = create_scale_rows_by_sqrt_kernel(dtype)
             self._G_scaled = wp.empty((batch_size, rows, cols), dtype=dtype, device=device)
-            self._syrk = DenseSyrk(batch_size, rows, cols, dtype, cublas)
+            wp_device = wp.get_device(device)
+            prefer_warp = _use_warp_scaled_syrk(rows, cols, dtype, wp_device.arch, wp_device.name)
+            self._syrk = DenseSyrk(batch_size, rows, cols, dtype, cublas, prefer_warp=prefer_warp)
 
     def __call__(self, G: wp.array3d, w: wp.array2d, C: wp.array3d, accumulate: bool = False) -> None:
         if self._use_warp:
