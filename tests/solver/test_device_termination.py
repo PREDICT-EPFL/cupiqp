@@ -20,7 +20,7 @@ def _dual_infeasible(qp):
     return dict(
         P=np.zeros((n, n)), c=np.ones(n),
         A=np.zeros((p, n)), b=np.zeros(p),
-        G=np.zeros((m, n)), h_u=qp["h_u"], h_l=qp["h_l"],
+        G=np.zeros((m, n)), h_u=np.full(m, np.inf), h_l=np.full(m, -np.inf),
         x_u=np.full(n, np.inf), x_l=np.full(n, -np.inf),
     )
 

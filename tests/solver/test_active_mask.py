@@ -11,7 +11,7 @@ import pytest
 import warp as wp
 
 from cupiqp import DenseSolver, Status
-from tests.helpers import random_dense_qp, stack_qps, to_wp, to_wp_dict
+from tests.helpers import random_dense_qp, random_feasible_qp, stack_qps, to_wp, to_wp_dict
 
 
 def _infeasible_qp(n, p, m, seed):
@@ -71,7 +71,11 @@ def test_terminated_problem_does_not_depend_on_the_rest_of_the_batch(preconditio
 def test_mixed_batch_matches_solo_solves(n):
     """Each problem of a batch with different iteration counts matches its solo
     solve. ``n = 40`` selects cuBLAS/cuSOLVER, which ignore the mask."""
-    qps = [random_dense_qp(s, n, P_EQ, M_INEQ) for s in (11, 12, 13, 14, 15)]
+    qps = []
+    for i in range(5):
+        qp = random_feasible_qp(i, n, P_EQ, M_INEQ)
+        qp["c"] = qp["c"] * (10.0 ** i)
+        qps.append(qp)
     batch = _solver(qps, preconditioner_iter=0)
     batch.solve()
     fields, status, iters = _snapshot(batch)
