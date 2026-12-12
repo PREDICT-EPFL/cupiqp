@@ -13,15 +13,26 @@ import pytest
 import warp as wp
 
 from cupiqp import DenseSolver, MultistageSolver, Status
-from tests.helpers import primal_infeasible, random_dense_qp, stack_qps, to_wp, to_wp_dict
+from tests.helpers import random_dense_qp, stack_qps, to_wp, to_wp_dict
 
 
 def _batch(np_dtype, seed=0, size=4):
-    """Three well-posed problems plus one primal infeasible problem, whose
-    stagnation exercises the infeasibility and finetune thresholds."""
+    """Three well-posed problems plus one deterministic primal-infeasible problem
+    whose stiff cost exercises both ``infeasibility_threshold`` and
+    ``finetune_thresholds`` in both float32 and float64."""
     rng = np.random.default_rng(seed)
     qps = [random_dense_qp(rng) for _ in range(size - 1)]
-    qps.append(primal_infeasible(qps[0]))
+    qp_stiff = dict(
+        P=1e4 * np.eye(8), c=np.zeros(8),
+        A=np.zeros((3, 8)), b=np.zeros(3),
+        G=np.zeros((5, 8)), h_l=np.full(5, -1.0), h_u=np.full(5, 1.0),
+        x_l=np.full(8, -1.0), x_u=np.full(8, 1.0),
+    )
+    qp_stiff["G"][0, 0] = 1.0
+    qp_stiff["G"][1, 0] = -1.0
+    qp_stiff["h_l"][:2] = 1.0
+    qp_stiff["h_u"][:2] = 2.0
+    qps.append(qp_stiff)
     return to_wp_dict(stack_qps(qps), np_dtype)
 
 
